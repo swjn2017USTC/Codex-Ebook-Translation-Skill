@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex Ebook Translation Skill"
+  short_description: "Chinese book translation with source and edition checks"
+  default_prompt: "用 $codex-ebook-translation-skill 翻译这本书成中文，独立审校并制作 EPUB 和 PDF。"

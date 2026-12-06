@@ -4,15 +4,17 @@
 
 做一本长书时，最容易出问题的是交接。扫描页提取出来的字看着没问题，合起来可能漏句。两个分段各译得通，接起来却可能重复。正文标题少了章号，原书目录又是齐的。这个技能把这些检查放回具体文件和页码，方便发现问题后只重做相关部分。
 
-仓库里有技能说明和术语库脚本。安装以后，把底本和要求交给 Codex，它会在你的工作目录里组织分批处理、审校和排版。书稿、OCR 结果和成品另外保存在你自己的目录里。
+仓库里有技能说明、术语库脚本，以及按章处理、独立审校、续跑和出书的本地工具。安装以后，把底本和要求交给 Codex。书稿、OCR 结果、回执和成品保存在你选的项目目录里。
+
+本次更新加入按章流水线、账户共享队列、可续跑的用量账本和 EPUB/PDF 并行构建。完整变更见[更新日志](CHANGELOG.md)。
 
 ## 安装
 
 ### 给自己安装一份
 
-在 Codex 里用 `$skill-installer`，让它从本仓库的 `political-book-translation` 目录安装。可以直接发这一句。
+在 Codex 里用 `$skill-installer`，让它从本仓库的 `codex-ebook-translation-skill` 目录安装。可以直接发这一句。
 
-> $skill-installer 请从 https://github.com/swjn2017USTC/Codex-Ebook-Translation-Skill 安装 `political-book-translation` 目录里的技能。
+> $skill-installer 请从 https://github.com/swjn2017USTC/Codex-Ebook-Translation-Skill 安装 `codex-ebook-translation-skill` 目录里的技能。
 
 也可以手动装。下面这段适用于 macOS、Linux 或 WSL 的终端。它会先克隆仓库，再把一个完整的技能目录放到用户级技能位置。已有同名技能时，先比较版本，留存旧版再更新。
 
@@ -20,15 +22,17 @@
 git clone https://github.com/swjn2017USTC/Codex-Ebook-Translation-Skill.git
 cd Codex-Ebook-Translation-Skill
 mkdir -p "$HOME/.agents/skills"
-if [ -e "$HOME/.agents/skills/political-book-translation" ] ||
-   [ -L "$HOME/.agents/skills/political-book-translation" ]; then
+if [ -e "$HOME/.agents/skills/codex-ebook-translation-skill" ] ||
+   [ -L "$HOME/.agents/skills/codex-ebook-translation-skill" ]; then
   printf '%s\n' '已有同名技能，请先保留旧版再更新。'
 else
-  cp -R political-book-translation "$HOME/.agents/skills/"
+  cp -R codex-ebook-translation-skill "$HOME/.agents/skills/"
 fi
 ```
 
-只想在一处使用时，可以把同一个技能目录放进工作仓库的 `.agents/skills/`。回到相应工作目录，输入 `$political-book-translation` 或在技能选择器里找 **Political Book Translation**。安装后还找不到，可重启 Codex 再试。自定义技能的发现规则见 [Codex 官方说明](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)。
+只想在一处使用时，可以把同一个技能目录放进工作仓库的 `.agents/skills/`。回到相应工作目录，输入 `$codex-ebook-translation-skill` 或在技能选择器里找 **Codex Ebook Translation Skill**。安装后还找不到，可重启 Codex 再试。自定义技能的发现规则见 [Codex 官方说明](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)。
+
+从旧版升级时，先把 `political-book-translation` 的备份移出 Codex 的技能扫描目录，再安装新目录，避免同一流程被加载两次。已有书籍继续用原项目、术语库和回执。采用新执行器时，让 Codex 把已核实的新范围导出到自己的状态目录，并复用可验证的旧回执。
 
 ### 需要准备哪些工具
 
@@ -39,8 +43,8 @@ fi
 | 处理原生 EPUB | Codex 的本地文件访问。通常用 ZIP 和 HTML 解析器检查阅读顺序、注释和插图，也可用 Pandoc 做辅助转换 |
 | 查看 PDF 文字层和渲染页 | Poppler 或 PyMuPDF。先抽看正文、目录、脚注，才知道文字层是否可靠 |
 | 对扫描件做 OCR | 可用的本机 OCR，或已授权的 PaddleOCR-VL 等服务。账号和服务配置由运行环境提供 |
-| 分批翻译、校对和看扫描页 | 能运行独立子代理的 Codex。可用时优先用 GPT-6 Luna 高思考，视觉复核需要能接收图像的子代理 |
-| 整理共享术语 | macOS、Linux 或 WSL 上的 Python 3，脚本只用标准库 |
+| 分批翻译、校对和看扫描页 | 本地执行器使用已通过 ChatGPT 登录的 Codex CLI。默认使用 GPT-6 Luna 高思考，按账户共享 3 个执行位。视觉任务需要模型支持图像 |
+| 整理共享术语和运行脚本 | macOS、Linux 或 WSL 上的 Python 3.9 或以上版本。术语脚本只用标准库，按章执行器和视觉规划需要 Pillow，PDF 盘点与成品链接检查需要 PyMuPDF |
 | 出 EPUB 和 PDF | Pandoc 便于转换。PDF 还需要 XeLaTeX、中文排版宏包如 `ctex`、本机中西文字体 |
 | 检查成品 | EPUBCheck、可开 EPUB 的独立阅读器，以及能查 PDF 目录和注释链接的阅读器或工具 |
 
@@ -52,13 +56,13 @@ fi
 
 在 Codex 中选能访问原文件的工作目录，然后提供底本的实际路径。
 
-> 用 $political-book-translation 把 `./inputs/示例著作.epub` 翻译成中文。先清点原书目录、章内小节和注释，再开始翻译。每批独立校对，最后全书审校。保留原注，必要的译注加「译者注」。交付中文 Markdown、EPUB 和 PDF。每次更新写已验收的翻译单元数和全书总数。
+> 用 $codex-ebook-translation-skill 把 `./inputs/示例著作.epub` 翻译成中文。先清点原书目录、章内小节和注释，再开始翻译。每批独立校对，最后全书审校。保留原注，必要的译注加「译者注」。交付中文 Markdown、EPUB 和 PDF。每次更新写已验收的翻译单元数和全书总数。
 
 原生 EPUB 通常直接提取。页序以 spine 为准，不能靠 XHTML 文件名判断。遇到大小写的罗马数字、章首说明、未写进原目录的小节，可以在这条请求里交代希望如何呈现。
 
 ### 手头是 PDF
 
-> 用 $political-book-translation 翻译 `./inputs/示例扫描本.pdf`。先检查文字层。允许使用本机 OCR。请对照差异页、脚注、目录和跨页接缝，保持原章号。无法确认的原注落点放章末并说明。先给我进度和审校后中文稿，待我决定是否加做阅读版。
+> 用 $codex-ebook-translation-skill 翻译 `./inputs/示例扫描本.pdf`。先检查文字层。允许使用本机 OCR。请对照差异页、脚注、目录和跨页接缝，保持原章号。无法确认的原注落点放章末并说明。先给我进度和审校后中文稿，待我决定是否加做阅读版。
 
 需要云端 OCR 时，可以另说哪些书或页允许提交、允许用什么服务。密钥由本机环境或凭据管理器提供。检查凭据时只确认是否可用，避免打印值或把它写进提示词、日志和仓库。
 
@@ -71,12 +75,27 @@ fi
 ## 实际会怎么做
 
 1. **先弄清底本。** 保存原件和版本信息，列出正文、附录和索引。扫描本把文字层、OCR 和原页各自留档。跨页的正文与脚注要找齐两端。
-2. **整理术语。** 从共享库读适用的分区，联网补查未解决的名字、事件、书名和概念。每一批只带上当前会用到的术语，并记录当时选定的译法。正式外语译本和二手研究的词，能对应的说明缘由，含义不一样的各自保存。
-3. **独立校对。** 一组负责翻译，另一组拿原文和译文复核。最后还会合起来通读。像一句话在页尾断开，两段译文可能都把半句补全，这一类问题得看合稿才显现。
-4. **从同一中文稿出书。** EPUB 让用户从正文点到章末脚注，再返回原处。PDF 的目录项可以点到正文，脚注优先放页底。相同的封面可用于两种版本，字体、正文和注释要实排检查。
+2. **整理术语。** 从共享库读适用的分区，联网补查未解决的名字、事件、书名和概念。每批使用按卷章核定的完整术语快照。正式外语译本与二手研究里的词有据可对应时记录缘由，义项不同则分开保存。
+3. **按章翻译和校对。** 一章的底本、注释与术语核准后即可开始，其他章节同时准备。先查漏段、脚注锚点和表格数字，再由独立会话对照原译。返工按问题单元安排，整卷合稿后仍要通读跨页拼接、术语和注释。
+4. **从同一中文稿出书。** EPUB 和 PDF 可以同时构建。EPUB 从正文跳到章末脚注，再返回原处。PDF 的目录可点到正文，脚注优先放页底。相同封面可用于两种版本，字体、正文和注释要实排检查。
 5. **验证和交付。** EPUBCheck 检查格式，再打开文件试跳转。PDF 要核对目录目标、章节样张、脚注和缺字。如果要求复制到下载目录，文件用中文书名、卷号和副标题命名，并核对复制后的内容。
 
 如果原书正文只有章名，目录给了 `II.`，先记录这两个读法。用户希望读者版按原目录编号时，正文标题、EPUB 导航和 PDF 目录要一起改。旧底本的原样仍可对查。
+
+## 进度、额度和续跑
+
+翻译长书时，让 Codex 报告已译、独立验收和总单元数。底本尚有疑点的章节单独挂起，已经具备条件的章节照常推进。429 限流时共享队列降档和退避；额度耗尽时先保留回执。OCR 恢复会列出应查询原作业、应核验归档和应补交的页。实际上传沿用你授权的服务与范围。
+
+Codex 会先根据底本生成清单。通常直接用前面的提问示例即可。需要查看或接管命令时，可在本仓库根目录指向已准备好的清单运行以下命令。清单格式和续跑办法见[执行器说明](codex-ebook-translation-skill/references/execution.md)。
+
+```sh
+python3 codex-ebook-translation-skill/scripts/pipeline.py \
+  ./work/book-manifest.json ./work/state
+python3 codex-ebook-translation-skill/scripts/runtime.py status ./work/state
+python3 codex-ebook-translation-skill/scripts/runtime.py report ./work/state
+```
+
+用量账本分阶段记录模型、输入、缓存命中、输出、重试和耗时。折算用量用于对照方案，实际套餐额度以账户用量为准。进一步缩减术语、整页重新分组和裁图保留为试验选项。变更模型输入或视觉范围前，用固定样本比较速度、用量和独立盲审结果。
 
 ## 工作目录长什么样
 
@@ -114,7 +133,7 @@ python3 scripts/terminology.py snapshot \
   ./work/terms-snapshot.md philosophy/author-slug
 ```
 
-`merge` 校验记录，写入本次涉及的分区和索引。同一个 ID 如果收到不一致的义项或译法，会另列为待核记录。`snapshot` 的原文输入可以是对象数组的 JSON，也可以是每行一个对象的 JSONL。对象有 `text` 字段即可。它会按分区和原文命中取有联网证据的术语，生成 Markdown 及同名 JSONL。完整字段见[术语库说明](political-book-translation/references/terminology-library.md)。
+`merge` 校验记录，写入本次涉及的分区和索引。同一个 ID 如果收到不一致的义项或译法，会另列为待核记录。`snapshot` 的原文输入可以是对象数组的 JSON，也可以是每行一个对象的 JSONL。对象有 `text` 字段即可。它会按分区和原文命中取有联网证据的术语，生成 Markdown 及同名 JSONL。完整字段见[术语库说明](codex-ebook-translation-skill/references/terminology-library.md)。
 
 例如，先把只在本项目用过的译法写成一行 JSONL。下面是一条格式示例。实际条目使用你自己的书内位置。补充了可核对的公开出处后，再由 Codex 核实并更新状态。
 
@@ -136,10 +155,13 @@ python3 scripts/terminology.py snapshot \
 
 ## 仓库里的文件
 
-- [SKILL.md](political-book-translation/SKILL.md) 是 Codex 载入的入口。
-- [底本、分批译校和续跑](political-book-translation/references/source-and-review.md) 说明页缝、章号、注释和重试怎么处理。
-- [跨书术语库](political-book-translation/references/terminology-library.md) 说明目录、字段、对应关系和命令。
-- [合稿、排版和交付检查](political-book-translation/references/editions-and-qa.md) 用于阅读版生成和修订。
-- [terminology.py](political-book-translation/scripts/terminology.py) 管理共享术语，不接触模型接口。
+- [SKILL.md](codex-ebook-translation-skill/SKILL.md) 是 Codex 载入的入口。
+- [底本、分批译校和续跑](codex-ebook-translation-skill/references/source-and-review.md) 说明页缝、章号、注释和重试怎么处理。
+- [跨书术语库](codex-ebook-translation-skill/references/terminology-library.md) 说明目录、字段、对应关系和命令。
+- [合稿、排版和交付检查](codex-ebook-translation-skill/references/editions-and-qa.md) 用于阅读版生成和修订。
+- [本地执行器和用量账本](codex-ebook-translation-skill/references/execution.md) 说明按章放行、视觉队列、并发校准和对照测试。
+- [terminology.py](codex-ebook-translation-skill/scripts/terminology.py) 管理共享术语，不接触模型接口。
+
+安装 Pillow 后，可从仓库根目录运行 `python3 -m unittest discover -s tests`。测试使用合成数据，无需登录 Codex 或调用 OCR。
 
 外部工具可查 [PaddleOCR 文档](https://www.paddleocr.ai/main/en/version3.x/pipeline_usage/PaddleOCR-VL.html)、[Pandoc 手册](https://pandoc.org/MANUAL.html) 和 [EPUBCheck 文档](https://www.w3.org/publishing/epubcheck/)。

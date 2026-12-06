@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
-                       'political-book-translation' / 'scripts'))
+                       'codex-ebook-translation-skill' / 'scripts'))
 import terminology
 
 
