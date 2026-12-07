@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -20,8 +21,12 @@ from uuid import uuid4
 MODEL = "gpt-6-luna"
 EFFORT = "high"
 TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
-              "output_tokens", "reasoning_output_tokens")
-RATES = {"gpt-6-luna": (2.5, 0.25, 12.5), "gpt-5.6-luna": (5, 0.5, 30)}
+              "output_tokens", "reasoning_output_tokens", "total_tokens")
+RATES = {"gpt-6-luna": (2.5, 0.25, 12.5), "gpt-5.6-luna": (5, 0.5, 30),
+         "gpt-6.2-sol": (50, 2.5, 250)}
+NATIVE = "codex-desktop"
+NATIVE_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
+NATIVE_LOG_SUFFIX = re.compile(r"(" + NATIVE_ID.pattern + r")\.jsonl$", re.I)
 
 
 def read(path):
@@ -222,7 +227,7 @@ def local_slot():
     yield 0.0
 
 
-def invoke(job, directory, environment, stop):
+def invoke(job, directory, environment, stop, *, disable_plugins=True):
     schema = directory / "schema.json"
     write(schema, job["schema"])
     command = [
@@ -232,6 +237,8 @@ def invoke(job, directory, environment, stop):
         "-c", "features.apps=false", "-c", "features.shell_tool=false",
         "-c", "features.multi_agent=false", "--output-schema", str(schema),
     ]
+    if disable_plugins:
+        command.extend(["--disable", "plugins"])
     for path in job.get("images", []):
         command.extend(["--image", str(Path(path).resolve())])
     command.extend(["--", "-"])
@@ -346,9 +353,9 @@ class Runtime:
                 if outcome == "ok":
                     receipt = {"result": result, "meter": finished}
                     write(receipt_path, receipt)
-                    self.finish(finished)
+                    self.finish(finished, fresh=True)
                     return receipt
-                self.finish(finished)
+                self.finish(finished, fresh=True)
                 if outcome == "quota":
                     self.quota_event.set()
                 if outcome not in {"rate_limited", "transient"} or retry == 2:
@@ -364,10 +371,13 @@ class Runtime:
         # its finish event.
         self.finish(receipt["meter"])
 
-    def finish(self, meter):
+    def finish(self, meter, *, fresh=False):
         with self.ledger_guard:
             if meter["attempt_id"] not in self.finished:
-                append(self.ledger, meter)
+                if fresh:
+                    append(self.ledger, meter)
+                else:
+                    record_meters(self.ledger, [meter])
                 self.finished.add(meter["attempt_id"])
 
     def map(self, items, run, workers=3, update=None):
@@ -395,49 +405,265 @@ class Runtime:
         return results
 
 
+def meter_identity(row):
+    transport = native_transport(row["transport"])
+    thread = row.get("thread")
+    native = transport == NATIVE or row.get("record_type") == "model_usage"
+    if row.get("record_type") == "account_snapshot":
+        key = ["account_snapshot", row.get("provider_job_id") or row["attempt_id"]]
+    elif transport == "codex-cli":
+        legacy = row.get("record_type") == "legacy_cli" or (
+            thread and row["attempt_id"] == digest([transport, thread]))
+        key = ["legacy_cli" if legacy else "attempt", row["attempt_id"]]
+    elif native and thread and row.get("response_id"):
+        key = ["response", thread, row["response_id"]]
+    elif native:
+        key = ["legacy", thread or row["attempt_id"]]
+    else:
+        key = [row.get("record_type", "external"), row.get("provider_job_id") or thread or row["attempt_id"]]
+    return transport, *key
+
+
+def more_complete(old, row):
+    if old["event"] != row["event"]:
+        return row if row["event"] == "finished" else old
+    merged = {**old, **{k: v for k, v in row.items() if v is not None and old.get(k) is None}}
+    left, right = usage_row(old.get("usage")), usage_row(row.get("usage"))
+    for key in TOKEN_KEYS:
+        if left[key] is None:
+            left[key] = right[key]
+        elif right[key] is not None and left[key] != right[key]:
+            raise ValueError(f"Conflicting token counts for {meter_identity(row)!r}")
+    merged["usage"] = left
+    return merged
+
+
+def effective_meters(path):
+    unique = {}
+    for row in records(path):
+        key = meter_identity(row)
+        unique[key] = more_complete(unique[key], row) if key in unique else row
+    return unique
+
+
+def record_meters(ledger, meters):
+    """Persist finished observations by their immutable identity across processes."""
+    updates = {}
+    with lock(ledger.with_suffix(".import.lock")):
+        unique = effective_meters(ledger)
+        for row in meters:
+            key = meter_identity(row)
+            previous = unique.get(key)
+            combined = more_complete(previous, row) if previous is not None else row
+            if combined != previous:
+                unique[key] = combined
+                updates[key] = combined
+        for combined in updates.values():
+            append(ledger, combined)
+    return len(updates)
+
+
+def native_transport(transport):
+    return NATIVE if transport in {NATIVE, "desktop-native", "native", "codex-native"} else transport
+
+
+def account_snapshot(source):
+    allowed = {"used_percent", "window_minutes", "window_duration_mins", "resets_at", "remaining", "limit",
+               "balance", "has_credits", "unlimited", "timestamp", "primary", "secondary", "credits"}
+    if not isinstance(source, dict):
+        return None
+    values = {}
+    for key, value in source.items():
+        if key not in allowed:
+            continue
+        if isinstance(value, dict):
+            values[key] = account_snapshot(value)
+        elif type(value) in {int, bool} or (type(value) is float and math.isfinite(value)):
+            values[key] = value
+        elif key == "timestamp" and isinstance(value, str):
+            values[key] = datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat()
+    return values
+
+
 def import_receipts(ledger, manifest):
-    """Import old actor receipts or external meters from explicitly named paths."""
+    """Import only explicitly selected meter fields, never the receipt's result."""
+    rows = []
     for item in manifest:
         source = read(Path(item["path"]))
-        actor = source.get("actor") or source.get("model_run") or source.get("worker") or source
+        actor = source.get("meter") or source.get("actor") or source.get("model_run") or source.get("worker") or source
         if not isinstance(actor, dict):
             actor = source
-        thread = actor.get("thread") or item.get("provider_job_id")
-        row = {"event": "finished", "attempt_id": digest([item["transport"], thread or digest(source)]),
-               "phase": item["phase"], "scope": item["scope"], "transport": item["transport"],
-               "model": actor.get("requested_model") or item.get("model"),
-               "effort": actor.get("requested_reasoning"), "thread": thread,
-               "usage": usage_row(actor.get("usage")), "elapsed_seconds": actor.get("elapsed_seconds"),
-               "outcome": item.get("outcome", "imported"), "billed_pages": item.get("billed_pages")}
-        append(ledger, row)
+        transport = native_transport(item["transport"])
+        response_id = actor.get("response_id") or item.get("response_id")
+        thread = actor.get("thread") or actor.get("thread_id") or item.get("thread")
+        provider_id = item.get("provider_job_id") or actor.get("provider_job_id")
+        record_type = item.get("record_type") or (
+            "model_usage" if transport in {NATIVE, "codex-cli"} else "external")
+        snapshot = account_snapshot(source.get("snapshot", source)) if record_type == "account_snapshot" else None
+        if record_type == "account_snapshot" and not snapshot:
+            raise ValueError("An account snapshot must contain a measured account field")
+        attempt = actor.get("attempt_id") or item.get("attempt_id")
+        if transport == "codex-cli" and not attempt:
+            # Preserve the old single-receipt identity when no attempt number was recorded.
+            attempt = digest([transport, thread or digest(source)])
+            record_type = "legacy_cli"
+        row = {"event": "finished", "attempt_id": attempt or digest([transport, thread, response_id,
+               provider_id, snapshot if snapshot is not None else digest(source)]),
+               "phase": item["phase"], "scope": item["scope"], "transport": transport, "record_type": record_type,
+               "model": actor.get("model") or actor.get("requested_model") or item.get("model"),
+               "effort": actor.get("effort") or actor.get("requested_reasoning"),
+               "thread": thread, "response_id": response_id, "provider_job_id": provider_id,
+               "usage": usage_row(actor.get("usage")) if snapshot is None else usage_row(None),
+               "elapsed_seconds": actor.get("elapsed_seconds"),
+               "outcome": item.get("outcome", actor.get("outcome", "imported"))}
+        for measure in ("billed_pages", "billed_images"):
+            value = item.get(measure, actor.get(measure))
+            row[measure] = value if type(value) is int and value >= 0 else None
+        if snapshot is not None:
+            row["snapshot"] = snapshot
+        rows.append(row)
+    return record_meters(ledger, rows)
+
+
+def time_bound(value):
+    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if moment.utcoffset() is None:
+        raise ValueError("Native usage timestamps must include a time zone")
+    return moment.timestamp()
+
+
+def native_session_logs(directory=None):
+    base = Path(directory or (Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions")).resolve()
+    if not base.is_dir():
+        raise ValueError("Native session directory does not exist")
+    for path in base.rglob("rollout-*.jsonl"):
+        match = NATIVE_LOG_SUFFIX.search(path.name)
+        if match and not path.is_symlink() and path.resolve().is_relative_to(base):
+            yield match[1], path
+
+
+def find_native_thread(root_session, agent_path, sessions_directory=None):
+    """Resolve an exact canonical agent path using only native session headers."""
+    if not NATIVE_ID.fullmatch(root_session) or not re.fullmatch(r"/root(?:/[a-zA-Z0-9_-]+)+", agent_path):
+        raise ValueError("Provide the root session UUID and a canonical subagent path")
+    depth = agent_path.count("/") - 1
+    matches = set()
+    for thread, path in native_session_logs(sessions_directory):
+        try:
+            with path.open("rb") as stream:
+                line = stream.readline(4 * 1024 * 1024)
+            if not line.endswith(b"\n"):
+                continue
+            header = json.loads(line)
+            data = header.get("payload", {})
+            if (header.get("type") != "session_meta" or data.get("session_id") != root_session
+                    or data.get("id") != thread or data.get("agent_path") != agent_path):
+                continue
+            spawn = data["source"]["subagent"]["thread_spawn"]
+            if (spawn["agent_path"] == agent_path and spawn["depth"] == depth
+                    and spawn["parent_thread_id"] == data.get("parent_thread_id")
+                    and NATIVE_ID.fullmatch(spawn["parent_thread_id"])
+                    and (depth > 1 or spawn["parent_thread_id"] == root_session)):
+                matches.add(thread)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    if len(matches) != 1:
+        raise JobError("native_thread_ambiguous" if matches else "native_thread_not_found")
+    return matches.pop()
+
+
+def collect_native(ledger, manifest):
+    """Read only exact per-response counters for explicitly scoped desktop threads."""
+    session = manifest["root_session_id"]
+    start, end = (time_bound(manifest[key]) for key in ("from", "until"))
+    threads = manifest["threads"]
+    if not NATIVE_ID.fullmatch(session) or start >= end or not threads or any(
+        not NATIVE_ID.fullmatch(thread) for thread in threads
+    ):
+        raise ValueError("A root session, explicit thread IDs and a nonempty time window are required")
+    meters, matched, warnings = [], set(), Counter()
+    for thread, path in sorted(native_session_logs(manifest.get("sessions_directory"))):
+        if thread not in threads:
+            continue
+        matched.add(thread)
+        with path.open("rb") as stream:
+            for line in stream:
+                if b'"token_usage_record"' not in line:
+                    continue
+                if not line.endswith(b"\n"):
+                    warnings["partial_token_records"] += 1
+                    continue
+                try:
+                    event = json.loads(line)
+                    if event.get("type") != "token_usage_record":
+                        continue
+                    data = event["payload"]
+                    moment = time_bound(event["timestamp"])
+                    if (data.get("thread_id") != thread or data.get("session_id") != session
+                            or not start <= moment < end):
+                        continue
+                    if manifest.get("root_turn_id") and data.get("root_turn_id") != manifest["root_turn_id"]:
+                        continue
+                    response_id = data.get("response_id")
+                    if not isinstance(response_id, str) or not response_id.startswith("resp_"):
+                        warnings["missing_response_ids"] += 1
+                        continue
+                    assignment = threads[thread]
+                    scope = assignment.get("turns", {}).get(data.get("turn_id"), assignment)
+                    meters.append({"event": "finished", "attempt_id": digest([NATIVE, thread, response_id]),
+                                   "record_type": "model_usage", "transport": NATIVE, "thread": thread,
+                                   "response_id": response_id, "turn_id": data.get("turn_id"),
+                                   "timestamp": moment, "phase": scope["phase"], "scope": scope["scope"],
+                                   "model": data.get("model"), "usage": usage_row(data.get("usage")),
+                                   "outcome": "recorded"})
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    warnings["invalid_token_records"] += 1
+    added = record_meters(ledger, meters)
+    return {"matched_threads": sorted(matched), "missing_threads": sorted(set(threads) - matched),
+            "threads_without_usage": sorted(matched - {meter["thread"] for meter in meters}),
+            "responses": len({meter_identity(meter) for meter in meters}), "new_ledger_events": added,
+            **warnings}
 
 
 def report(path):
-    unique = {}
-    finalized = set()
-    for row in records(path):
-        if row["event"] == "finished":
-            finalized.add(row["attempt_id"])
-        actor = (row["transport"], row.get("thread") or row["attempt_id"])
-        old = unique.get(actor)
-        if old is None or (
-            row["event"] == "finished" and
-            (old["event"] == "started" or
-             sum(v is not None for v in row.get("usage", {}).values()) >
-             sum(v is not None for v in old.get("usage", {}).values()))
-        ):
-            unique[actor] = row
+    unique = effective_meters(path)
+    detailed = {(key[0], key[2]) for key in unique if key[1] == "response"}
+    cli_threads = {}
+    for key, row in unique.items():
+        if key[:2] == ("codex-cli", "attempt") and row.get("thread"):
+            cli_threads.setdefault(row["thread"], []).append(row)
     totals = {}
-    for row in unique.values():
-        if row["event"] == "started" and row["attempt_id"] in finalized:
-            continue
+    for key, row in unique.items():
         label = f"{row['phase']} / {row['transport']} / {row.get('model') or 'unknown'}"
-        total = totals.setdefault(label, {"calls": 0, "unknown_usage": 0, "billed_pages": 0,
+        total = totals.setdefault(label, {"calls": 0, "unknown_usage": 0, "billed_pages": 0, "billed_images": 0,
                                          "credits_known_only": 0.0, "worker_seconds": 0.0,
                                          "queue_wait_seconds": 0.0, "retry_attempts": 0, "limited": 0,
+                                         "unknown_credits": 0, "unknown_billed_pages": 0, "unknown_billed_images": 0,
+                                         "legacy_unattributed": 0, "account_snapshots": [],
+                                         "known_tokens": {key: 0 for key in TOKEN_KEYS},
                                          **{k: 0 for k in TOKEN_KEYS}})
+        if row.get("record_type") == "account_snapshot":
+            total["account_snapshots"].append(row["snapshot"])
+            continue
+        if key[1] == "legacy" and (key[0], key[2]) in detailed:
+            total["legacy_unattributed"] += 1
+            continue
+        if key[1] == "legacy_cli" and (attempts := cli_threads.get(row.get("thread"))):
+            usage = usage_row(row.get("usage"))
+            if len(attempts) == 1 and all(attempts[0].get(name) == row.get(name) for name in
+                    ("phase", "scope", "model")) and all(
+                    usage[name] is not None and usage[name] == attempts[0].get("usage", {}).get(name)
+                    for name in ("input_tokens", "cached_input_tokens", "output_tokens")):
+                continue
+            total["legacy_unattributed"] += 1
+            continue
         total["calls"] += 1
+        if "ocr" in row["transport"].lower():
+            total["unknown_billed_pages"] += row.get("billed_pages") is None
+        if "image" in row["transport"].lower():
+            total["unknown_billed_images"] += row.get("billed_images") is None
         total["billed_pages"] += row.get("billed_pages") or 0
+        total["billed_images"] += row.get("billed_images") or 0
         total["worker_seconds"] += row.get("elapsed_seconds") or 0
         total["queue_wait_seconds"] += row.get("queue_wait_seconds") or 0
         total["retry_attempts"] += (row.get("retry") or 0) > 0
@@ -445,17 +671,22 @@ def report(path):
         usage = row.get("usage", {})
         cost = credits(row.get("model"), usage)
         total["credits_known_only"] += cost or 0
+        total["unknown_credits"] += cost is None
         total["unknown_usage"] += any(usage.get(key) is None for key in
                                       ("input_tokens", "cached_input_tokens", "output_tokens"))
         for key in TOKEN_KEYS:
             total[key] += usage.get(key) or 0
+            total["known_tokens"][key] += usage.get(key) is not None
+    for total in totals.values():
+        total["token_totals_known_only"] = {key: total[key] if total["known_tokens"][key] else None
+                                            for key in TOKEN_KEYS}
     return totals
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["queue", "status", "report", "import", "pause", "resume", "account-status",
-                                            "resume-account"])
+                                            "resume-account", "collect-native"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("manifest", type=Path, nargs="?")
     parser.add_argument("--workers", type=int, default=3)
@@ -488,6 +719,9 @@ def main():
     if not args.manifest:
         parser.error("this command requires a manifest")
     jobs = read(args.manifest)
+    if args.command == "collect-native":
+        print(encode(collect_native(state / "usage.jsonl", jobs)))
+        return
     if args.command == "import":
         import_receipts(state / "usage.jsonl", jobs)
         return

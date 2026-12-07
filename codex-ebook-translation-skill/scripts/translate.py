@@ -261,6 +261,16 @@ def packet_identity(book_sha, units, terms, focused=False, stable=False):
     return digest(evidence)[:24], evidence
 
 
+def pin_neighborhood(units):
+    protected = []
+    for i, unit in enumerate(units):
+        neighbors = [units[j] if 0 <= j < len(units) and units[j]["section"] == unit["section"] else None
+                     for j in (i - 1, i + 1)]
+        context = [None if row is None else [row["id"], row["text"], row.get("context")] for row in neighbors]
+        protected.append({**unit, "neighbor_evidence_sha256": digest(context)})
+    return protected
+
+
 def reviewed_unit_path(runtime, book_sha, unit, glossary):
     identity = digest([book_sha, unit, glossary, DRAFT_INSTRUCTIONS, REVIEW_INSTRUCTIONS,
                        DRAFT_SCHEMA, REVIEW_SCHEMA, MODEL, EFFORT])
@@ -288,7 +298,8 @@ def load_reviewed_unit(runtime, path, unit):
 
 
 def translate_packet(runtime, book_sha, units, terms, status_update=None, focused=False,
-                     stable=False, repair_join=None):
+                     stable=False, repair_join=None, *, reuse_units=False):
+    reuse_units = reuse_units or stable
     payload = language_payload(units, terms, focused)
     scope, evidence = packet_identity(book_sha, units, terms, focused, stable)
     output = runtime.directory / "packets" / scope / "acceptance.json"
@@ -300,7 +311,7 @@ def translate_packet(runtime, book_sha, units, terms, status_update=None, focuse
         # from their immutable receipts to reconstruct accepted rows.
     sources = {u["id"]: u for u in units}
     unit_proofs = {uid: reviewed_unit_path(runtime, book_sha, unit, term_rows([unit], terms, focused))
-                   for uid, unit in sources.items()} if stable else {}
+                   for uid, unit in sources.items()} if reuse_units else {}
     accepted = {uid: row for uid, proof in unit_proofs.items()
                 if (row := load_reviewed_unit(runtime, proof, sources[uid]))}
     reused = len(accepted)
@@ -352,7 +363,7 @@ def translate_packet(runtime, book_sha, units, terms, status_update=None, focuse
         focus = language_payload([sources[uid] for uid in current], terms, focused)
         stage = "first_review" if step == 0 else "repair_review"
         review_evidence = ({**evidence, "candidates": {uid: digest(text) for uid, text in current.items()}}
-                           if stable else evidence)
+                           if reuse_units else evidence)
         checked = call(runtime, stage, scope, REVIEW_INSTRUCTIONS, REVIEW_SCHEMA,
                        {**focus, "candidate": current}, review_evidence, stable)
         try:
@@ -370,7 +381,7 @@ def translate_packet(runtime, book_sha, units, terms, status_update=None, focuse
             if decision["status"] == "pass":
                 accepted[uid] = {"id": uid, "zh": current[uid], "review_thread": thread,
                                  "review_key": checked["meter"]["key"]}
-                if stable:
+                if reuse_units:
                     write(unit_proofs[uid], {"accepted": accepted[uid], "draft_thread": draft_actors[uid],
                                             "review_evidence": review_evidence})
             else:
@@ -421,6 +432,7 @@ def main():
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--budget", type=int, default=7200)
     parser.add_argument("--experimental-focused-terms", action="store_true")
+    parser.add_argument("--reuse-reviewed-units", action="store_true")
     args = parser.parse_args()
     manifest = read(args.manifest)
     edition = manifest["edition"]
@@ -428,6 +440,8 @@ def main():
     if any(file_digest(Path(x["path"])) != x["sha256"] for x in witnesses) or manifest.get("source_holds"):
         parser.error("edition digest mismatch or unresolved source holds")
     units = manifest["units"]
+    if args.reuse_reviewed_units:
+        units = pin_neighborhood(units)
     terms = manifest.get("terms", [])
     focused = args.experimental_focused_terms
     batches = list(packets(units, terms, args.budget, focused))
@@ -469,7 +483,8 @@ def main():
             summary()
 
     def run(batch):
-        return translate_packet(runtime, edition["sha256"], batch, terms, stage_progress, focused)
+        return translate_packet(runtime, edition["sha256"], batch, terms, stage_progress, focused,
+                                reuse_units=args.reuse_reviewed_units)
 
     results = runtime.map(batches, run, args.workers, update=save_progress)
     accepted = {unit["id"]: unit for _, result, _ in results if result for unit in result["accepted"]}

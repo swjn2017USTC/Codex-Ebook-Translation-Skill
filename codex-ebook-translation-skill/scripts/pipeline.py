@@ -6,8 +6,9 @@ import threading
 import time
 
 from runtime import JobError, Runtime, digest, encode, file_digest, lock, read, write
-from translate import RepairJoin, packet_identity, packets, translate_packet
-from visual import current_decisions, identify, visual_packets
+from source_map import check_source_map
+from translate import RepairJoin, packet_identity, packets, pin_neighborhood, translate_packet
+from visual import adjudication_cases, current_decisions, expanded_page_types, identify, visual_packets
 
 
 CHECKS = ("source", "notes", "terminology")
@@ -30,14 +31,28 @@ def approval_revision(path):
     return stat.st_mtime_ns, stat.st_ino
 
 
-def pin_neighborhood(units):
-    protected = []
-    for i, unit in enumerate(units):
-        neighbors = [units[j] if 0 <= j < len(units) and units[j]["section"] == unit["section"] else None
-                     for j in (i - 1, i + 1)]
-        context = [None if row is None else [row["id"], row["text"], row.get("context")] for row in neighbors]
-        protected.append({**unit, "neighbor_evidence_sha256": digest(context)})
-    return protected
+def review_source_pages(source, runtime, directory, batch_size, share_pages):
+    def review(jobs):
+        with ThreadPoolExecutor(max_workers=min(len(jobs) or 1, 3)) as pool:
+            list(pool.map(runtime.run, jobs))
+
+    expanded = set()
+    while True:
+        cases = identify(source, expanded)
+        decisions = current_decisions(runtime.directory, cases)
+        review(visual_packets([item for item in cases if item["id"] not in decisions], directory,
+                              batch_size, "full", "visual_full", share_pages))
+        decisions = current_decisions(runtime.directory, cases)
+        conflicts = adjudication_cases(cases, decisions)
+        if conflicts:
+            review(visual_packets(conflicts, directory, batch_size, "full", "visual_adjudication",
+                                  adjudications={item["id"]: decisions[item["id"]]
+                                                 for item in conflicts}))
+            decisions = current_decisions(runtime.directory, cases)
+        extra = expanded_page_types(cases, decisions) - expanded
+        if not extra:
+            return cases, decisions
+        expanded.update(extra)
 
 
 def plan_chapter(chapter, runtime, share_pages):
@@ -60,15 +75,7 @@ def plan_chapter(chapter, runtime, share_pages):
         if edition_sha is not None and source.get("edition_sha256") != edition_sha:
             raise JobError("visual_witness_for_wrong_edition")
         related = runtime.directory / "source" / file_digest(Path(path))
-        cases = identify(source)
-        reviews = current_decisions(runtime.directory, cases)
-        jobs = visual_packets([item for item in cases if item["id"] not in reviews], related,
-                              chapter.get("visual_batch", 3), "full", "visual_full", share_pages)
-        # A caller or source reviewer still approves the resulting transcription.
-        # Visual calls share the account ticket queue with drafts and reviews.
-        with ThreadPoolExecutor(max_workers=min(len(jobs) or 1, 3)) as pool:
-            list(pool.map(runtime.run, jobs))
-        reviews = current_decisions(runtime.directory, cases)
+        cases, reviews = review_source_pages(source, runtime, related, chapter.get("visual_batch", 3), share_pages)
         if any(reviews.get(item["id"], {}).get("status") != "verified" for item in cases):
             raise JobError("source_visual_hold")
         expected_receipts = chapter.get("approved_visual_receipts")
@@ -84,11 +91,13 @@ def plan_chapter(chapter, runtime, share_pages):
 
 
 def run_pipeline(manifest, runtime, workers=3, budget=7200, optimized=False, share_pages=False,
-                 serial_prep=False, prepare=plan_chapter):
+                 serial_prep=False, prepare=plan_chapter, *, reuse_units=False):
     if workers < 1:
         raise ValueError("workers must be positive")
     edition = manifest["edition"]
     check_files([edition])
+    if source_map := manifest.get("source_map"):
+        check_source_map(edition, source_map)
     chapters = manifest["chapters"]
     identifiers = [chapter["id"] for chapter in chapters]
     if not chapters or len(set(identifiers)) != len(identifiers):
@@ -154,7 +163,7 @@ def run_pipeline(manifest, runtime, workers=3, budget=7200, optimized=False, sha
 
     def run_packet(batch, terms, repair):
         result = translate_packet(runtime, edition["sha256"], batch, terms, stage,
-                                  stable=optimized, repair_join=repair)
+                                  stable=optimized, repair_join=repair, reuse_units=reuse_units)
         scope, _ = packet_identity(edition["sha256"], batch, terms, stable=optimized)
         stage(scope, {"drafted": result["drafted"], "accepted": len(result["accepted"]),
                       "held": len(result["holds"])})
@@ -191,7 +200,7 @@ def run_pipeline(manifest, runtime, workers=3, budget=7200, optimized=False, sha
                             if [item["id"] for item in plan["units"]] != expected[uid]:
                                 raise ValueError(f"{uid}: approval changed the frozen source roster")
                             terms = plan.get("terms", [])
-                            units = pin_neighborhood(plan["units"]) if optimized else plan["units"]
+                            units = pin_neighborhood(plan["units"]) if optimized or reuse_units else plan["units"]
                             attempts = list(packets(units, terms, budget))
                             repair = RepairJoin(runtime) if optimized else None
                             results[uid] = {}
@@ -244,12 +253,14 @@ def main():
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--budget", type=int, default=7200)
     parser.add_argument("--experimental-payloads", action="store_true")
+    parser.add_argument("--reuse-reviewed-units", action="store_true")
     parser.add_argument("--experimental-share-pages", action="store_true")
     parser.add_argument("--serial-prep", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     progress = run_pipeline(read(options.manifest), Runtime(options.state), options.workers,
                             options.budget, options.experimental_payloads,
-                            options.experimental_share_pages, options.serial_prep)
+                            options.experimental_share_pages, options.serial_prep,
+                            reuse_units=options.reuse_reviewed_units)
     print(encode(progress))
     if not progress["ready_for_volume_review"]:
         raise SystemExit(1)

@@ -178,7 +178,9 @@ class WorkflowTests(unittest.TestCase):
             images[page] = str(image)
 
         def case(uid, *pages):
-            return {"id": uid, "regions": [{"page": n, "image": images[n]} for n in pages]}
+            return {"id": uid, "regions": [
+                {"page": n, "image": images[n], "bbox": [0, 0, 20, 20]} for n in pages
+            ]}
 
         cases = [case("a", 1), case("b", 1), case("c", 1, 2), case("d", 2), case("e", 3), case("f", 3)]
         old = visual_groups(cases, 2)

@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from inventory import delivery, link_target, local, package
-from runtime import JobError, encode, file_digest, lock, read, write
+from runtime import JobError, digest, encode, file_digest, lock, read, write
 
 
 def ensure_epub_returns(path):
@@ -102,6 +102,47 @@ def run_builder(master, output, arguments, state, volume_required):
     return artifact, {"build_seconds": build_time, "format_check_seconds": check_time}
 
 
+def verified_file(reference):
+    path = Path(reference["path"])
+    if not path.is_absolute() or not path.is_file() or file_digest(path) != reference["sha256"]:
+        raise JobError(f"edition_dependency_mismatch: {path}")
+    return path
+
+
+def pdf_review_pages(previous, current):
+    import fitz
+
+    with fitz.open(previous) as before, fitz.open(current) as after:
+        if len(before) != len(after):
+            return {"status": "pagination_changed", "pages_before": len(before), "pages_after": len(after)}
+        changed = []
+        for index, (old, new) in enumerate(zip(before, after), 1):
+            if old.rect != new.rect or old.get_pixmap(dpi=96).digest != new.get_pixmap(dpi=96).digest:
+                changed.append(index)
+        neighbors = sorted({page + shift for page in changed for shift in (-1, 0, 1)
+                            if 1 <= page + shift <= len(after)})
+        return {"status": "review_in_reader", "changed_pages": changed, "pages_to_review": neighbors,
+                "raster_dpi": 96}
+
+
+def reader_evidence(kind, artifact, artifact_sha, baseline):
+    if not baseline:
+        return {"status": "pending"}
+    previous = verified_file(baseline["artifact"])
+    receipt = read(verified_file(baseline["review"]))
+    previous_sha = baseline["artifact"]["sha256"]
+    review_sha = receipt.get(f"{kind}_sha256") or receipt.get(kind, {}).get("sha256")
+    if receipt.get("status") != "accepted" or review_sha != previous_sha:
+        raise JobError(f"{kind}_reader_baseline_mismatch")
+    result = {"status": "pending", "previous_artifact": baseline["artifact"],
+              "previous_review": baseline["review"]}
+    if artifact_sha == previous_sha:
+        result["status"] = "reused_identical_artifact"
+    elif kind == "pdf":
+        result["raster_comparison"] = pdf_review_pages(previous, artifact)
+    return result
+
+
 def build(master, config, state, serial=False, specimen=False):
     with lock(state / ".edition-build.lock", nonblocking=True):
         return build_locked(master, config, state, serial, specimen)
@@ -125,12 +166,41 @@ def build_locked(master, config, state, serial, specimen):
     pinned = folder / "edition-build.json"
     commands = {kind: config[kind] for kind in ("epub", "pdf")}
     key = {"master_sha256": source_hash, "commands": commands, "specimen": specimen}
-    if pinned.is_file() and read(pinned) != key:
-        raise JobError("edition_build_recipe_changed")
-    write(pinned, key)
+    dependencies = config.get("dependencies")
+    if dependencies is None:
+        if pinned.is_file() and read(pinned) != key:
+            raise JobError("edition_build_recipe_changed")
+        write(pinned, key)
+    elif set(dependencies) != commands.keys() or not all(isinstance(refs, list) for refs in dependencies.values()):
+        raise JobError("edition_dependencies_must_name_both_formats")
     started = time.monotonic()
+
     def one(kind):
-        return run_builder(master, f"reader.{kind}", commands[kind], folder / kind, source_hash)
+        recipe_dir = folder / kind
+        if dependencies is None:
+            return run_builder(master, f"reader.{kind}", commands[kind], recipe_dir, source_hash)
+        references = sorted(dependencies[kind], key=lambda row: row["path"])
+        if len({row["path"] for row in references}) != len(references):
+            raise JobError(f"duplicate_{kind}_edition_dependency")
+        for reference in references:
+            verified_file(reference)
+        recipe = {"master_sha256": source_hash, "command": commands[kind], "specimen": specimen,
+                  "dependencies": references, "builder_sha256": file_digest(Path(__file__))}
+        identity = digest(recipe)
+        recipe_dir = recipe_dir / identity
+        frozen = recipe_dir / "recipe.json"
+        seal = recipe_dir / "artifact.json"
+        artifact = recipe_dir / f"reader.{kind}"
+        if frozen.is_file() and read(frozen) != recipe:
+            raise JobError(f"{kind}_recipe_conflict")
+        if artifact.is_file() and (not seal.is_file() or file_digest(artifact) != read(seal).get("sha256")):
+            artifact.rename(recipe_dir / f".unverified-{uuid4().hex}{artifact.suffix}")
+        write(frozen, recipe)
+        artifact, timing = run_builder(master, artifact.name, commands[kind], recipe_dir, source_hash)
+        for reference in references:
+            verified_file(reference)
+        write(seal, {"path": str(artifact), "sha256": file_digest(artifact)})
+        return artifact, {**timing, "recipe_sha256": identity}
 
     with ThreadPoolExecutor(max_workers=1 if serial else 2) as pool:
         a, b = list(pool.map(one, ("epub", "pdf")))
@@ -143,6 +213,14 @@ def build_locked(master, config, state, serial, specimen):
     result = {"master_sha256": source_hash, "specimen": specimen, "elapsed_seconds": time.monotonic() - started,
               "epub": {"path": str(epub), **epub_time, **e}, "pdf": {"path": str(pdf), **pdf_time, **p},
               "reading_qa": "pending samples in readers", "publication_ready": False}
+    if baselines := config.get("reader_baselines"):
+        result["reader_evidence"] = {
+            kind: reader_evidence(kind, path, result[kind]["sha256"], baselines.get(kind))
+            for kind, path in (("epub", epub), ("pdf", pdf))
+        }
+        if not specimen and all(row["status"] == "reused_identical_artifact"
+                                for row in result["reader_evidence"].values()):
+            result["reading_qa"] = "inherited from exact reviewed artifacts"
     write(folder / "audit.json", result)
     return result
 
