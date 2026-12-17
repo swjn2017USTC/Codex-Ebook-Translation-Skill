@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "root",
+    "start"
+  ],
+  "properties": {
+    "root": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "start": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "cap": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "baseline": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "calibration_units": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "weekly_ceiling": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    }
+  }
+}

@@ -347,8 +347,8 @@ def execute_trial(frozen, config, state, expected_cases):
     cost_ratio = (b["credits"] + shared_cost) / (a["credits"] + shared_cost) if a["credits"] and not unknown_cost else None
     wall_ratio = ((candidate_wall + shared_wall) / (control_wall + shared_wall)
                   if control_wall and not resumed else None)
-    quality_gate = enough and not new_errors and preferences["candidate"] >= preferences["control"]
-    max_cost, max_wall = (1, .9) if whole_page_sharing else (.85, 1.15)
+    quality_gate = len(cases) >= 60 and enough and not new_errors and preferences["candidate"] >= preferences["control"]
+    max_cost, max_wall = (.85, .9) if whole_page_sharing else (.85, 1.15)
     release = (quality_gate and (visual_protocol != "compact" or compact_confirmations) and
                not blind_metrics["failed_jobs"] and cost_ratio is not None and cost_ratio <= max_cost and
                wall_ratio is not None and wall_ratio <= max_wall)

@@ -9,13 +9,17 @@ metadata:
 
 Work from the user's edition. Keep the original, source readings, terminology decisions, reviewed translation, and reading files identifiable and recoverable.
 
+## 原生执行入口
+
+默认按[原生队列与按证据复用](references/native-v2.md)执行。只用原生 GPT-6 Luna high 会话认领译校，主对话负责预算、争议和交付。首选已有交接清单、已验收单元和冻结主稿。原文、译文和完整回执只写项目目录。保留全文终审和出版验收。未获翻译授权的电子化成果停留在交接阶段。
+
 ## Start or resume
 
 - Use the user's project location. Find an existing book project before starting another. Otherwise use a separate directory per book under a shared `book-translations/` folder in the chosen workspace. Keep credentials and book data out of installed skill folders and shared repositories.
 - Confirm what files and formats the task calls for. Check where the actual source, known checkpoints, and requested deliverables are. Record editions, source hashes, output formats, and any OCR upload authorization. Rehash changed inputs before resuming.
-- The main agent coordinates and integrates. Give terminology research, visual reading, translation, and independent review to delegated workers. Prefer GPT-6 Luna at high reasoning when available. Respect a specified model and effort, verify the route once with a small test, and obtain agreement before changing an explicitly required route. Keep translator and reviewer in separate sessions. An independent review receives the original and the candidate, with scope and terms, so it can make its own judgment.
+- The main agent coordinates and integrates. Give terminology research, visual reading, translation, and independent review to delegated workers. Prefer GPT-6 Luna at high reasoning when available. Respect a specified model and effort, verify the route once with a small test, and obtain agreement before changing an explicitly required route. For an explicitly requested native subagent route, use the native launcher for each delegated stage and queue pending units if that route is temporarily unavailable. Keep translator and reviewer in separate sessions. An independent review receives the original and the candidate, with scope and terms, so it can make its own judgment.
 - **Always pass `--disable plugins` when launching a batch worker with `codex exec`.** Each CLI cold start can download the remote plugin catalog again. The bundled runner applies the flag by default. This applies to batch CLI workers launched from a desktop chat as well. See [execution](references/execution.md#调度用量和续跑) for custom launchers.
-- For multi-chapter work, use the [ready-chapter queue](references/execution.md#桌面原生委派) with native desktop workers or the [shared CLI account queue](references/execution.md#按章流水线). Let workers write receipts directly and use compact progress checkpoints. Release each approved chapter while source preparation runs ahead. Keep full-volume review and edition QA after chapter coverage. Use matched pilots before changing model input, visual scopes or concurrency.
+- For multi-chapter work, use the [ready-chapter queue](references/execution.md#桌面原生委派) with native desktop workers (the CLI queue is for legacy workflows). Let workers write receipts directly and use compact progress checkpoints. Release each approved chapter while source preparation runs ahead. Keep full-volume review and edition QA after chapter coverage. Use matched pilots before changing model input, visual scopes or concurrency.
 
 ## Establish the source
 

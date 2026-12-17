@@ -6,7 +6,7 @@
 
 仓库里有技能说明、术语库脚本，以及按章处理、独立审校、续跑和出书的本地工具。安装以后，把底本和要求交给 Codex。书稿、OCR 结果、回执和成品保存在你选的项目目录里。
 
-12 月 7 日更新了桌面原生子智能体的调度、日文竖排底本的复核，以及 EPUB 和 PDF 的排版验收。用桌面版翻译长书时，子智能体可以自己领任务、交回执并继续做下一批。旧项目仍可从原有记录续跑。各项改动和试验结果见[更新日志](CHANGELOG.md)。
+12 月 17 日更新了长书续跑。换了底本、改了术语或重新分包时，Codex 可以核对上次的译稿和独立审校记录，列出哪些段落可以沿用、哪些需要重审。详见[更新日志](CHANGELOG.md)。
 
 ## 安装
 
@@ -43,8 +43,8 @@ fi
 | 处理原生 EPUB | Codex 的本地文件访问。通常用 ZIP 和 HTML 解析器检查阅读顺序、注释和插图，也可用 Pandoc 做辅助转换 |
 | 查看 PDF 文字层和渲染页 | Poppler 或 PyMuPDF。先抽看正文、目录、脚注，才知道文字层是否可靠 |
 | 对扫描件做 OCR | 可用的本机 OCR，或已授权的 PaddleOCR-VL 等服务。账号和服务配置由运行环境提供 |
-| 分批翻译、校对和看扫描页 | Codex 桌面原生子智能体，或使用已通过 ChatGPT 登录的 Codex CLI 执行器。建议用 GPT-6 Luna 高思考。桌面队列默认有 3 个工作位，CLI 默认按账户共享 3 个执行位。视觉任务需要模型支持图像 |
-| 整理共享术语和运行脚本 | macOS、Linux 或 WSL 上的 Python 3.9 或以上版本。术语脚本只用标准库，按章执行器和视觉规划需要 Pillow，PDF 盘点与成品链接检查需要 PyMuPDF |
+| 分批翻译、校对和看扫描页 | 新版桌面队列要求原生 GPT-6 Luna high 子智能体。旧版 CLI 执行器需要已登录的 Codex CLI。桌面队列默认有 3 个工作位，CLI 默认按账户共享 3 个执行位。视觉任务需要模型支持图像 |
+| 整理共享术语和运行脚本 | macOS、Linux 或 WSL 上的 Python 3.12。术语脚本只用标准库，按章执行器和视觉规划需要 Pillow，PDF 盘点与成品链接检查需要 PyMuPDF |
 | 出 EPUB 和 PDF | Pandoc 便于转换。PDF 还需要 XeLaTeX、中文排版宏包如 `ctex`、本机中西文字体 |
 | 检查成品 | EPUBCheck、可开 EPUB 的独立阅读器，以及能查 PDF 目录和注释链接的阅读器或工具 |
 
@@ -90,7 +90,19 @@ fi
 
 用桌面原生子智能体时，`desktop.py` 管理任务认领、回执和中断恢复。主对话可只读取上次汇报以来的变更。用 CLI 批量跑时，执行器会加上 `--disable plugins`，避免每次启动工作进程都拉取插件目录。
 
-Codex 会先根据底本生成清单。通常直接用前面的提问示例即可。需要查看或接管命令时，可在本仓库根目录指向已准备好的清单运行以下命令。清单格式和续跑办法见[执行器说明](codex-ebook-translation-skill/references/execution.md)。
+### 从旧稿继续
+
+> 请先核对上次的交接清单和独立审校记录。告诉我能沿用多少单元，哪些需要重审，预计还要多少折算用量。保留旧状态，另建目录继续。全书完成后再做独立终审。
+
+例如，改了一个人名的译法，可以用术语索引查出涉及哪些段落。只有逐段核实过术语依赖，才会把复审范围缩到这些段落。依赖记录不完整时，按整份适用术语表判断。旧稿缺少独立会话证据时，仍可供核对，验收数只计入有充分证据的单元。
+
+新版队列从本机 `~/.codex/state_5.sqlite` 只读查询会话关系和模型信息，并读取相应的本地日志。数据库结构不兼容或缺少原生会话记录时，无法完成身份核验。原生队列的清单、预算和命令见[原生队列指南](codex-ebook-translation-skill/references/native-v2.md)。
+
+在书籍状态目录的 `meter.json` 中可设置项目折算用量上限 `cap` 或账户周用量百分比上限 `weekly_ceiling`。达到上限时暂停派发新任务，已经领走的任务可以交回，因此最终用量可能超过设定值。可手动创建 `PAUSED` 文件暂停派发。参见[计量配置](codex-ebook-translation-skill/schemas/meter.schema.json)和[底本交接格式](codex-ebook-translation-skill/schemas/handoff.schema.json)。
+
+### 旧版 CLI 项目
+
+以下命令适用于已准备好 CLI 清单的项目，从仓库根目录运行。详见[执行器说明](codex-ebook-translation-skill/references/execution.md)。
 
 ```sh
 python3 codex-ebook-translation-skill/scripts/pipeline.py \

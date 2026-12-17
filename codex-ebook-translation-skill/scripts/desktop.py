@@ -1,5 +1,7 @@
 """Local chapter dispatch and acceptance for manually attached Codex Desktop agents."""
 import argparse
+import efficiency as ef
+import native_reuse
 from contextlib import contextmanager
 import hashlib
 import json
@@ -127,6 +129,7 @@ class DesktopQueue:
             raise ValueError("The manifest needs distinct, ordered chapter IDs")
         total = sum(len(chapter.get("unit_ids", chapter.get("units", []))) for chapter in prepared)
         config = {"manifest_sha256": digest(manifest), "pins": refs, "budget": budget, "total_units": total}
+        native_reuse.configure(manifest,config)
         with self.transaction(create=True) as db:
             if existing := db.execute("SELECT config FROM settings").fetchone():
                 if json.loads(existing["config"]) != config:
@@ -224,16 +227,25 @@ class DesktopQueue:
             read_pin(approval_ref)
             pins.append(approval_ref)
         config = json.loads(db.execute("SELECT config FROM settings").fetchone()["config"])
+        version={}
+        reused=set()
+        if config.get("native_root"):
+            version=native_reuse.fingerprints(config,chapter,units,terms,merged)
+            reused=native_reuse.reuse(self,db,config,chapter,units,version)
         for batch in packets(units, terms, config["budget"]):
+            batch=[u for u in batch if u["id"] not in reused]
+            if not batch: continue
             scoped_terms = term_rows(batch, terms, False)
             data = {"units": batch, "terms": scoped_terms}
             packet_ref = self.freeze_input(data)
             ids = [unit["id"] for unit in batch]
             self.add_job(db, chapter, "draft", {"unit_ids": ids, "source_sha256": {
                 unit["id"]: digest(unit) for unit in batch}, "terms_sha256": digest(scoped_terms),
-                "packet": packet_ref, "pins": pins, "round": 0})
+                "packet": packet_ref, "pins": pins, "round": 0,
+                **({"reuse_keys":{i:version[i] for i in ids},"native_root":config["native_root"]} if version else {})})
         db.execute("UPDATE jobs SET state = 'complete', reason = NULL WHERE id = ?", (source["id"],))
         self.event(db, "chapter_approved", {"chapter": chapter, "units": len(roster)})
+        if reused: self.maybe_volume(db)
 
     def approve(self, chapter, path):
         path = Path(path).resolve()
@@ -283,12 +295,18 @@ class DesktopQueue:
             if (self.state / "PAUSED").exists():
                 return {"job": None, "reason": "paused"}
             active = db.execute("SELECT worker, thread FROM jobs WHERE state = 'leased'").fetchall()
-            if len(active) >= CAPACITY:
+            root=json.loads(db.execute("select config from settings").fetchone()[0]).get("native_root")
+            limit=CAPACITY
+            if root:
+                ef.identity(root,thread)
+                limit=ef.guard(self.state,root)
+                if not limit: return {"job":None,"reason":"budget_or_meter_pause"}
+            if len(active) >= limit:
                 return {"job": None, "reason": "capacity"}
             if any(row["thread"] == thread or row["worker"] == worker for row in active):
                 return {"job": None, "reason": "actor_already_active"}
             ready = db.execute("SELECT * FROM jobs WHERE state = 'ready' AND role = ? "
-                               "ORDER BY CASE stage WHEN 'repair' THEN 0 ELSE 1 END, rowid", (role,)).fetchall()
+                               "ORDER BY CASE stage WHEN 'adjudication' THEN 0 WHEN 'repair' THEN 1 ELSE 2 END, rowid", (role,)).fetchall()
             for row in ready:
                 if not self.independent(db, row, worker, thread):
                     continue
@@ -307,6 +325,8 @@ class DesktopQueue:
                 db.execute("UPDATE jobs SET state = 'leased', lease = ?, until = ?, worker = ?, thread = ? "
                            "WHERE id = ?", (lease, until, worker, thread, row["id"]))
                 db.execute("INSERT INTO assignments VALUES (?, ?, ?, ?)", (row["chapter"], role, worker, thread))
+                if root:
+                    self.event(db,"meter",dict(job=row["id"],stage=row["stage"],actor=thread,event="claim",at=self.clock()))
                 response = {"job": row["id"], "chapter": row["chapter"], "stage": row["stage"], "role": role,
                             "lease": lease, "until": until, "worker": worker, "thread": thread,
                             "input_sha256": digest(payload), "input": payload}
@@ -361,9 +381,14 @@ class DesktopQueue:
             if job["state"] != "leased" or job["until"] <= self.clock():
                 raise JobError("lease_lost")
             payload = json.loads(job["input"])
+            root=json.loads(db.execute("select config from settings").fetchone()[0]).get("native_root")
+            if root: ef.identity(root,job["thread"])
             if receipt["input_sha256"] != digest(payload):
                 raise JobError("wrong_input_version")
             self.check_payload(payload)
+            if root and "reuse_keys" in payload:
+                # Recheck the actual source and candidate proof references before acceptance.
+                if payload.get("draft_receipt"): pin(payload["draft_receipt"])
             if receipt["outcome"] == "blocked":
                 reason = receipt["reason"]
                 if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", reason):
@@ -377,6 +402,9 @@ class DesktopQueue:
                 self.event(db, "completed", {"job": job["id"], "chapter": job["chapter"], "stage": job["stage"]})
             else:
                 raise ValueError("Outcome must be complete or blocked")
+            if root:
+                self.event(db,"meter",dict(job=job["id"],stage=job["stage"],actor=job["thread"],
+                    event="done" if receipt["outcome"]=="complete" else "blocked",at=self.clock()))
             db.execute("UPDATE jobs SET receipt_sha = ? WHERE id = ?", (receipt_sha, job["id"]))
         return {"job": job["id"], "state": receipt["outcome"], "replayed": False}
 
@@ -406,6 +434,7 @@ class DesktopQueue:
                 raise JobError("invalid_candidate_coverage_or_structure")
             review = {**payload, "candidate": artifact, "candidate_sha256": {
                 uid: digest(candidates[uid]) for uid in ids}, "draft_thread": job["thread"], "draft_worker": job["worker"]}
+            if "reuse_keys" in payload: review["draft_receipt"]=self.freeze_input(receipt)
             self.add_job(db, chapter, "review", review)
             return
         # A held or repaired work item can share the parent artifact with already accepted units.
@@ -435,6 +464,9 @@ class DesktopQueue:
                          "candidate_sha256": candidate_shas[uid], "candidate": payload["candidate"],
                          "review": artifact, "review_job": job["id"], "review_thread": job["thread"],
                          "draft_thread": payload["draft_thread"]}
+                if "reuse_keys" in payload:
+                    proof.update(reuse_key=payload["reuse_keys"][uid],native_root=payload["native_root"],
+                                 draft_receipt=payload["draft_receipt"],review_receipt=self.freeze_input(receipt))
                 db.execute("INSERT INTO acceptances (id, proof) VALUES (?, ?)", (uid, encode(proof)))
             elif status == "material_issue" and payload["round"] < REPAIR_LIMIT:
                 repair.append(uid)
@@ -479,8 +511,11 @@ class DesktopQueue:
             payload = json.loads(job["input"])
             pins.update({item["path"]: item for item in payload["pins"]})
             pins[payload["packet"]["path"]] = payload["packet"]
+        for job in db.execute("select input from jobs where stage='source'"):
+            pins.update({r["path"]: r for r in json.loads(job[0])["pins"]})
         for proof in proofs:
-            for key in ("candidate", "review"):
+            for key in ("candidate","review","draft_receipt","review_receipt"):
+                if key not in proof: continue
                 pins[proof[key]["path"]] = proof[key]
         self.add_job(db, None, "volume_review", {"unit_ids": roster, "accepted": accepted, "pins": list(pins.values())})
 
@@ -530,6 +565,9 @@ def main():
     for command in options.values():
         command.add_argument("state", type=Path)
     options["init"].add_argument("manifest", type=Path)
+    options["init"].add_argument("--native-root")
+    options["init"].add_argument("--policy")
+    options["init"].add_argument("--legacy-offline",action="store_true")
     options["init"].add_argument("--budget", type=int, default=7200)
     options["approve"].add_argument("chapter")
     options["approve"].add_argument("approval", type=Path)
@@ -556,7 +594,12 @@ def main():
             return
         queue = DesktopQueue(args.state)
         if args.command == "init":
-            queue.initialize(read(args.manifest), args.budget)
+            manifest=read(args.manifest)
+            if args.native_root: manifest["native_root"]=args.native_root
+            if args.policy: manifest["policy"]=args.policy
+            if not queue.database.exists() and not args.legacy_offline and not manifest.get("native_root"):
+                raise JobError("native_root_required_for_new_queue")
+            queue.initialize(manifest, args.budget)
             result = queue.compact()
         elif args.command == "approve":
             result = queue.approve(args.chapter, args.approval)
@@ -577,6 +620,10 @@ def main():
     except (OSError, ValueError, KeyError, TypeError) as error:
         # Raw book data may occur in a failed schema or JSON object.
         parser.exit(1, encode({"error": "invalid_desktop_data", "type": type(error).__name__}) + "\n")
+    if args.command in ("compact","init") and len(encode(result).encode())>980:
+        path=queue.state/"deltas"/(digest(result)+".json")
+        ef.write(path,result,True)
+        result={**{k:v for k,v in result.items() if k!="events"},"detail":str(path)}
     print(encode(result))
 
 

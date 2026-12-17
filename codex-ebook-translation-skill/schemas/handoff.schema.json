@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "schema",
+    "source",
+    "reader",
+    "root",
+    "version",
+    "parent",
+    "figures",
+    "tables",
+    "indexes",
+    "units"
+  ],
+  "properties": {
+    "schema": {
+      "const": "book-handoff/1"
+    },
+    "source": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "reader": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "units": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+          "id",
+          "range",
+          "text_hash",
+          "holds",
+          "locations",
+          "proofs",
+          "independent_required"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "locations": {
+            "type": "array",
+            "minItems": 1
+          },
+          "holds": {
+            "type": "array"
+          },
+          "proofs": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  }
+}
